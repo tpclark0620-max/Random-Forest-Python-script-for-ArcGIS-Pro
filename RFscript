@@ -1,0 +1,305 @@
+# =============================================================================
+# RANDOM FOREST HABITAT SUITABILITY MODEL
+# Target Species: Monarch Butterfly & Milkweed (Four Corners Region, USA)
+# Input Variables: Annual Temp, Elevation, Northness, Annual Precipitation,
+#                  Seasonal Precipitation, Seasonal Temperature, Clay, Water Distance
+# Author: Thomas Clark. with help from Claud AI
+# Date: 2026
+# Instructions: Paste this entire script into the ArcGIS Pro Python window.
+#               Update the USER CONFIGURATION section before running.
+# This scrip can be used for any species with known occurance points and absence or pseudo absence points. Training points must be part of the same shape file with values in the attribute table 1: "occurance" and 0: "absence"
+# Input rasters must be clipped to the same extent
+# =============================================================================
+
+import arcpy
+import os
+import numpy as np
+import traceback
+
+# ─────────────────────────────────────────────────────────────────────────────
+# USER CONFIGURATION  ← Edit everything in this block before running
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Workspace / output folder
+WORKSPACE = r"Workspace Path"           # Must already exist
+
+
+OUT_COORD_SYS = arcpy.SpatialReference(WKID)
+
+# Presence/absence training points (shapefile or feature class)
+# Required fields: "Presence" (1 = present, 0 = absent)
+TRAINING_POINTS = r"Training points path"
+PRESENCE_FIELD  = "Presence"
+
+# Continuous raster inputs (must share the same extent, cell size, and projection
+# OR set RESAMPLE_INPUTS = True below to auto-align them)
+RASTERS = {
+    "annual_tem"       : r"Input raster path",
+    "elevation"         : r"Input raster path",
+    "northness"         : r"Input raster path",     # cos(aspect) raster, -1 to 1
+    "annual_pre"     : r"Input raster path",
+    "seasonal_p"   : r"Input raster path",
+    "seasonal_t"     : r"Input raster path",
+    "clay"              : r"Input raster path",
+    "water_dist"    : r"Input raster path",
+}
+
+# Study-area mask raster or polygon (leave None to skip clipping)
+STUDY_AREA_MASK = None
+
+# Output raster paths
+OUT_SUITABILITY = os.path.join(WORKSPACE, "outputSuitability.tif")   # Final probability surface
+OUT_CLASSIFIED  = os.path.join(WORKSPACE, "outputSuitability_classified.tif")    # 3-class (Low/Med/High)
+
+# Random Forest parameters
+RF_N_ESTIMATORS = 500    # Number of trees (higher = more stable, slower)
+RF_MAX_DEPTH    = None   # Max tree depth (None = unlimited)
+RF_MIN_SAMPLES  = 5      # Minimum samples per leaf
+RF_RANDOM_STATE = 42     # Seed for reproducibility
+
+# Resampling: set True if input rasters have different cell sizes / extents
+RESAMPLE_INPUTS = True
+SNAP_RASTER     = "elevation"   # Key from RASTERS dict — all others will snap to this
+
+# Class thresholds for the classified output (0–1 probability)
+LOW_MED_THRESHOLD  = 0.33   # Below = Low suitability
+MED_HIGH_THRESHOLD = 0.66   # Above = High suitability
+
+# ─────────────────────────────────────────────────────────────────────────────
+# END USER CONFIGURATION
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── 0. Environment setup ─────────────────────────────────────────────────────
+arcpy.env.workspace          = WORKSPACE
+arcpy.env.overwriteOutput    = True
+arcpy.env.outputCoordinateSystem = OUT_COORD_SYS
+
+if STUDY_AREA_MASK:
+    arcpy.env.mask = STUDY_AREA_MASK
+
+# Check Spatial Analyst extension
+if arcpy.CheckExtension("Spatial") == "Available":
+    arcpy.CheckOutExtension("Spatial")
+else:
+    raise RuntimeError("Spatial Analyst extension not available.")
+
+from arcpy.sa import *
+
+RASTER_KEYS = list(RASTERS.keys())
+print(f"[1/7] Environment configured. Processing {len(RASTER_KEYS)} predictor rasters.")
+
+# ── 1. Optional: Resample / snap all rasters to a common grid ────────────────
+
+
+# ── 2. Extract predictor values at training points ───────────────────────────
+print("[3/7] Extracting raster values at training points...")
+
+# Build a list of raster paths in consistent order for extraction
+raster_list = [(key, RASTERS[key]) for key in RASTER_KEYS]
+
+# ExtractMultiValuesToPoints adds a field per raster
+tmp_points = os.path.join(WORKSPACE, "_training_extracted.shp")
+arcpy.management.CopyFeatures(TRAINING_POINTS, tmp_points)
+
+arcpy.sa.ExtractMultiValuesToPoints(
+    tmp_points,
+    [[r_path, key] for key, r_path in raster_list],
+    "NONE"
+)
+
+# ── 3. Build feature matrix X and label vector y ────────────────────────────
+print("[4/7] Building training matrix from extracted values...")
+
+X_rows, y_rows, skipped = [], [], 0
+with arcpy.da.SearchCursor(tmp_points, [PRESENCE_FIELD] + RASTER_KEYS) as cur:
+    for row in cur:
+        label  = row[0]
+        values = row[1:]
+        # Skip rows with NoData in any predictor
+        if None in values or any(v is None for v in values):
+            skipped += 1
+            continue
+        y_rows.append(int(label))
+        X_rows.append(list(values))
+
+print(f"   Training samples: {len(X_rows)}  |  Skipped (NoData): {skipped}")
+if len(X_rows) < 30:
+    raise ValueError("Too few valid training samples. Check raster extents and training points.")
+
+X = np.array(X_rows, dtype=np.float32)
+y = np.array(y_rows, dtype=np.int32)
+
+# ── 4. Train Random Forest classifier ────────────────────────────────────────
+print("[5/7] Training Random Forest model...")
+
+try:
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.model_selection import cross_val_score
+    from sklearn.preprocessing import StandardScaler
+except ImportError:
+    raise ImportError(
+        "scikit-learn is required. Install it in the ArcGIS Pro Python environment:\n"
+        "  Open ArcGIS Pro > Python Package Manager > Search 'scikit-learn' > Install"
+    )
+
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+
+rf = RandomForestClassifier(
+    n_estimators = RF_N_ESTIMATORS,
+    max_depth    = RF_MAX_DEPTH,
+    min_samples_leaf = RF_MIN_SAMPLES,
+    random_state = RF_RANDOM_STATE,
+    n_jobs       = -1,       # Use all CPU cores
+    class_weight = "balanced"  # Handles class imbalance (more absences than presences)
+)
+rf.fit(X_scaled, y)
+
+# Cross-validation accuracy (5-fold)
+cv_scores = cross_val_score(rf, X_scaled, y, cv=5, scoring="roc_auc")
+print(f"   Cross-validation AUC: {cv_scores.mean():.3f} ± {cv_scores.std():.3f}")
+
+# Feature importance table
+print("\n   Variable Importance:")
+importances = sorted(zip(RASTER_KEYS, rf.feature_importances_), key=lambda x: -x[1])
+for name, imp in importances:
+    bar = "█" * int(imp * 40)
+    print(f"   {name:<22} {imp:.4f}  {bar}")
+print()
+
+# ── 5. Apply model across entire study area ──────────────────────────────────
+print("[6/7] Applying model to study area rasters (this may take several minutes)...")
+
+# Read all predictor rasters into numpy arrays
+raster_arrays, nodata_mask, ref_raster = [], None, None
+
+for key in RASTER_KEYS:
+    ras = arcpy.Raster(RASTERS[key])
+    
+    nodata_val = ras.noDataValue
+    if nodata_val is None:
+        nodata_val = -9999
+    
+    arr = arcpy.RasterToNumPyArray(ras, nodata_to_value=nodata_val).astype(np.float32)
+    arr[arr == nodata_val] = np.nan
+
+    if nodata_mask is None:
+        nodata_mask = np.isnan(arr)
+        ref_raster  = ras
+    else:
+        nodata_mask = nodata_mask | np.isnan(arr)
+
+    raster_arrays.append(arr)
+    print(f"   Loaded: {key}  shape={arr.shape}")
+
+# Stack into (pixels, features) matrix
+pixel_matrix = np.stack([a.ravel() for a in raster_arrays], axis=1).astype(np.float32)
+
+# Identify valid (non-nodata) pixels
+valid_mask   = ~nodata_mask.ravel()
+valid_pixels = pixel_matrix[valid_mask]
+
+# Scale using the same scaler fitted on training data
+valid_scaled = scaler.transform(valid_pixels)
+
+# Predict probability of presence (class index 1)
+class_idx = list(rf.classes_).index(1)
+nrows, ncols = raster_arrays[0].shape        
+n_pixels = nrows * ncols 
+prob_flat  = np.full(n_pixels, np.nan, dtype=np.float32)
+prob_flat[valid_mask] = rf.predict_proba(valid_scaled)[:, class_idx].astype(np.float32)
+
+prob_grid = prob_flat.reshape(nrows, ncols)
+
+# ── 6. Write output rasters ──────────────────────────────────────────────────
+print("[7/7] Writing output rasters...")
+
+ref_desc   = arcpy.Describe(ref_raster)
+lower_left = arcpy.Point(ref_desc.extent.XMin, ref_desc.extent.YMin)
+cell_width = ref_desc.meanCellWidth
+cell_height= ref_desc.meanCellHeight
+
+# --- Continuous suitability surface (0–1 probability) ---
+out_ras = arcpy.NumPyArrayToRaster(
+    prob_grid,
+    lower_left,
+    cell_width,
+    cell_height,
+    value_to_nodata=np.nan
+)
+out_ras.save(OUT_SUITABILITY)  # ← save FIRST
+arcpy.management.DefineProjection(OUT_SUITABILITY, OUT_COORD_SYS)  # ← then define projection on the file path
+print(f"   Saved: {OUT_SUITABILITY}")
+
+# --- Classified surface: 1=Low, 2=Medium, 3=High ---
+classified = np.where(np.isnan(prob_grid), np.nan,
+             np.where(prob_grid < LOW_MED_THRESHOLD,  1,
+             np.where(prob_grid < MED_HIGH_THRESHOLD, 2, 3)))
+
+# Fill NaN with 0 first (NaN can't exist in integer arrays)
+classified_int = np.where(np.isnan(classified), 0, classified).astype(np.int32)
+
+cls_ras = arcpy.NumPyArrayToRaster(
+    classified_int,
+    lower_left,
+    cell_width,
+    cell_height,
+    value_to_nodata=0  # use 0 as NoData instead of NaN
+)
+cls_ras.save(OUT_CLASSIFIED)  # ← save FIRST
+arcpy.management.DefineProjection(OUT_CLASSIFIED, OUT_COORD_SYS)  # ← then define projection on the file path
+print(f"   Saved: {OUT_CLASSIFIED}")
+
+# ── 7. Auto-symbolize classified raster in current map ───────────────────────
+try:
+    aprx    = arcpy.mp.ArcGISProject("CURRENT")
+    map_obj = aprx.listMaps()[0]
+
+    # Add continuous layer
+    suit_lyr = map_obj.addDataFromPath(OUT_SUITABILITY)
+    suit_lyr.name = "Monarch & Milkweed Suitability (Probability)"
+
+    # Add classified layer
+    cls_lyr = map_obj.addDataFromPath(OUT_CLASSIFIED)
+    cls_lyr.name = "Suitability Class (Low / Medium / High)"
+
+    # Force unique value symbology using arcpy.mp.LayerFile approach
+    arcpy.management.BuildRasterAttributeTable(OUT_CLASSIFIED, "Overwrite")
+
+    sym = cls_lyr.symbology
+   # sym.colorizer.stretchType = "None"
+    cls_lyr.symbology = sym
+
+    print("   Layers added to map.")
+    print("   Note: Manually apply Unique Values symbology in the Contents pane.")
+
+except Exception as sym_err:
+    import traceback
+    print(f"   Could not add layers ({sym_err})")
+    print(traceback.format_exc())
+
+# ── Cleanup temporary files ───────────────────────────────────────────────────
+for tmp in [tmp_points] + [RASTERS[k] for k in RASTER_KEYS if k.startswith("_resamp_")]:
+    try:
+        if arcpy.Exists(tmp):
+            arcpy.management.Delete(tmp)
+    except Exception:
+        pass
+
+arcpy.CheckInExtension("Spatial")
+
+print("\n" + "="*60)
+print("  HABITAT SUITABILITY MODEL COMPLETE")
+print("="*60)
+print(f"  Probability surface : {OUT_SUITABILITY}")
+print(f"  Classified surface  : {OUT_CLASSIFIED}")
+print(f"  AUC (5-fold CV)     : {cv_scores.mean():.3f}")
+print(f"  Predictors used     : {', '.join(RASTER_KEYS)}")
+print("="*60)
+
+
+
+print(f"Number of raster keys: {len(RASTER_KEYS)}")
+for i, key in enumerate(RASTER_KEYS):
+    print(f"  {i+1}. {key}")
+
